@@ -17,9 +17,9 @@ MiniMind 自带训练好的 tokenizer，放在 `model/tokenizer.json` 和 `model
 
 词表大小直接决定两个层的参数量：embedding 层 `vocab_size × hidden_size`，输出层（lm_head）同样大小。对 MiniMind 这种 `hidden_size=512` 的小模型（MiniMind2-Small 约 26M 参数），6400 的词表对应 `6400 × 512 ≈ 3.3M` 参数；如果换成 Qwen2 的 15 万词表，光这一层就 7000 万以上，比整个 Small 模型还大几倍。所以小模型选小词表是合理取舍：牺牲一点编解码效率（中文分得更碎），换回参数预算。代价是 PPL 这类按 token 统计的指标在不同 tokenizer 间不可直接比，跨 tokenizer 比较时 BPB（Bits Per Byte）更可靠。
 
-## train_tokenizer.py：训一个 BPE 分词器
+## train_tokenizer.py：训一个 Byte-Level BPE 分词器
 
-核心是 `train_tokenizer()`，用 HuggingFace `tokenizers` 库训练一个 BPE 模型：
+核心是 `train_tokenizer()`，用 HuggingFace `tokenizers` 库训练一个 BBPE 模型：
 
 ```python
 tokenizer = Tokenizer(models.BPE())
@@ -35,8 +35,8 @@ tokenizer.decoder = decoders.ByteLevel()
 
 几个要点：
 
-- **BPE（Byte-Pair Encoding）**：从单字节开始，反复把最高频的相邻 token 对合并成一个新 token，直到词表达到 `vocab_size`。高频词组会合并成单个 token，低频内容退化到字节级别，所以任何输入都能编码、不会出现 unk 失败。
-- **ByteLevel**：在字节层面切分，配合 `initial_alphabet` 覆盖全部 256 个字节，保证 UTF-8 的中文等多字节字符也能无损还原。
+- **BPE（Byte-Pair Encoding）**：一种合并算法——从当前切分出的初始符号开始，反复把最高频的相邻符号对合并成新 token，直到词表达到 `vocab_size`。初始符号既可能是字符，也可能是其他单位；**“从字节开始”不是 BPE 算法本身的属性**。
+- **ByteLevel + BBPE**：MiniMind 额外指定了 `ByteLevel` pre-tokenizer 和 decoder，并把全部 256 个字节放进 `initial_alphabet`。所以这里的实际算法是 **Byte-Level BPE（BBPE）**：初始单位是字节、合并过程也在字节符号上进行。任何 UTF-8 文本都能拆成字节序列，因此正常输入可以无损编码、不会落入 `unk`；中文等多字节字符会先拆成多个字节符号，再通过 merge 逐步合并。
 - **训练语料**：`get_texts()` 从 `pretrain_hq.jsonl` 逐行读 `text` 字段（脚本里只取前 10000 行做实验）。tokenizer 的训练只需要纯文本，和模型训练是两回事。
 
 ## 三个特殊 token
@@ -78,12 +78,12 @@ assert tokenizer.token_to_id("<|im_end|>")   == 2
 
 1. MiniMind 为什么用 6400 这么小的词表？对小模型它省在哪里，代价是什么？
 2. `<|im_start|>` 和 `<|im_end|>` 的 id 分别是多少，各自扮演 tokenizer 配置里的什么角色？
-3. BPE 为什么不会遇到「这个字不在词表里」的 unk 问题？
+3. MiniMind 为什么不会遇到「这个字不在词表里」的 unk 问题？这里起作用的是 BPE 算法本身，还是它的 Byte-Level 配置？
 
 <details>
 <summary>参考答案</summary>
 
 1. 小词表让 embedding 层和 lm_head（各 `vocab_size × hidden_size`）的参数大幅缩小，对 0.1B 量级模型省下可观参数预算；代价是编解码效率较低（中文切得更碎），且跨 tokenizer 比 PPL 不公平，需改用 BPB。
 2. `<|im_start|>` id=1，是 `bos_token`（消息开始）；`<|im_end|>` id=2，是 `eos_token`（消息结束）。
-3. BPE 基于 ByteLevel，最坏情况退化到单字节，而 `initial_alphabet` 覆盖全部 256 个字节，任何 UTF-8 文本都能用字节序列表示，所以不会出现无法编码的 token。
+3. 起作用的是 Byte-Level 配置，不是 BPE 算法本身。MiniMind 用 `ByteLevel` 把文本先拆成字节符号，并让 `initial_alphabet` 覆盖全部 256 个字节；BPE 只负责在这些符号上反复合并。最坏情况会退化到单字节，而任何 UTF-8 文本都能写成字节序列，所以正常输入不会出现无法编码的 token。普通字符级 BPE 若词表外出现未见字符，仍可能有 `unk`。
 </details>
