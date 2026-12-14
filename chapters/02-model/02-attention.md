@@ -84,6 +84,8 @@ output = scores @ xv          # [B,8,T,T] @ [B,8,T,64] = [B,8,T,64]
 
 分数转成概率分布（softmax 同样先升 float 再转回，理由同 RMSNorm），再用这个分布对 V 加权求和。一句话：先算「该关注谁」，再把「关注到的内容」按权重汇总。softmax 后那行 `attn_dropout` 是对注意力权重做 dropout——训练时随机丢弃一部分注意力连接做正则，推理时 `nn.Dropout` 自动失效。
 
+上游把这次升精度提前到了第 6 步的 matmul 之后，因为 `-1e9` 在 fp16 上会溢出，理由见下方源码细节第 3 点。
+
 **9. 拼回隐藏维度**
 
 ```python
@@ -130,15 +132,26 @@ extended_attention_mask = (1.0 - extended_attention_mask) * -1e9
 scores = scores + extended_attention_mask
 ```
 
-`attention_mask` 是 `[B, T]`（1=有效 token、0=pad）。两次 `unsqueeze(1).unsqueeze(2)` 插出 head 维和 query 维，变 `[B, 1, 1, T]`，加到 `scores [B, H, T, T]` 时广播到所有 head、所有 query 行——即**每个 query 对所有 pad key 列都减 1e9**，softmax 后权重≈0。`(1.0 - mask) * -1e9`：有效位 `(1-1)*-1e9=0` 不变，pad 位 `(1-0)*-1e9=-1e9` 压没。这里用 `-1e9` 而非 causal 的 `-inf`，因为两者会相加，若某行全 `-inf` 会让 softmax 出 NaN，大负数更安全。
+`attention_mask` 是 `[B, T]`（1=有效 token、0=pad）。两次 `unsqueeze(1).unsqueeze(2)` 插出 head 维和 query 维，变 `[B, 1, 1, T]`，加到 `scores [B, H, T, T]` 时广播到所有 head、所有 query 行——即**每个 query 对所有 pad key 列都减 1e9**，softmax 后权重≈0。`(1.0 - mask) * -1e9`：有效位 `(1-1)*-1e9=0` 不变，pad 位 `(1-0)*-1e9=-1e9` 压没。
 
-**3. `scores.float()` 升精度再 type_as**
+用 `-1e9` 而不用 `-inf`，是因为它要和 causal mask 的 `-inf` 相加：某行的可见 key 若全被 pad 掉，整行加完是有限大负数，softmax 得到均匀分布；若这一位也是 `-inf`，整行 `-inf` 做 softmax 就是 NaN。
+
+**3. 升精度必须发生在加 mask 之前**
+
+书里贴的这段是 v2 / v3 快照的写法——`F.softmax(scores.float(), dim=-1)`，升精度在 softmax 那一刻。上游后来把 `.float()` 往前挪到了 matmul 之后：
 
 ```python
-scores = F.softmax(scores.float(), dim=-1).type_as(xq)
+scores = (xq @ xk.transpose(-2, -1)).float() / math.sqrt(self.head_dim)
+...
+if attention_mask is not None: scores += (1.0 - attention_mask.unsqueeze(1).unsqueeze(2)) * -1e9
+output = self.attn_dropout(F.softmax(scores, dim=-1).type_as(xq)) @ xv
 ```
 
-和 [RMSNorm](01-block-and-rmsnorm.md) 同款：softmax 含指数和归一化，对数值精度敏感，低精度训练时先升 float32 算、算完转回原 dtype，避免 `exp` 溢出或精度损失。
+差别只在时机，但决定了一段代码能不能在 fp16 下端到端跑通。`-1e9` 这个数值只在 fp32 / bf16 下安全：fp16 的最小可表示值约 `-65504`，`-1e9` 加到 fp16 的 `scores` 上会饱和成 `-inf`，前面「大负数更安全」的设计当场失效。左 padding 时某个 query 在因果范围内可见的 key 全被 pad 掉，整行 softmax 就是 NaN，下一层再通过 K/V 投影扩散到同一条序列的有效 token 上。
+
+旧写法救不回来：溢出发生在 `scores + mask`，而 `.float()` 在它之后。挪到 matmul 后面，掩码累加和 softmax 就都在 fp32 里完成，最后 `.type_as(xq)` 转回原 dtype；fp32 / bf16 路径下这是 no-op，收益全在 fp16。
+
+上游 2026-09 的 `[fix] float16 下 attention mask 的 -1e9 溢出成 -inf` 就是这一处。softmax 含指数和归一化，对数值精度敏感，先升 float32 再算本身和 [RMSNorm](01-block-and-rmsnorm.md) 同款，区别只在于**升精度的时机**：晚一步就来不及了。
 
 </details>
 
@@ -149,6 +162,7 @@ scores = F.softmax(scores.float(), dim=-1).type_as(xq)
 3. 为什么 RoPE 加在 Q/K 上而不是 V 上？
 4. causal mask 用什么方式实现？它和 next-token prediction 有什么关系？
 5.（源码细节）padding mask 为什么要 `unsqueeze(1).unsqueeze(2)`？为什么它用 `-1e9` 而 causal mask 用 `-inf`？
+6.（源码细节）`scores.float()` 为什么必须写在加 mask 之前？写在 softmax 里会出什么问题？
 
 <details>
 <summary>参考答案</summary>
@@ -157,5 +171,6 @@ scores = F.softmax(scores.float(), dim=-1).type_as(xq)
 2. `scores` 是 `[B, 8, T, T]`（按 Q 的 8 个头）；`repeat_kv` 把 K/V 从 2 个头复制成 8 个（`n_rep=4`），对齐 Q 头数。
 3. 位置要参与 `QK^T` 的匹配打分才能影响「关注谁」，所以加在 Q/K 上；V 只提供被汇总的内容，不需要位置参与打分。
 4. 给分数矩阵上三角加 `-inf`，softmax 后权重为 0，使每个位置只能看自己和之前的 token；这保证预测第 t 个 token 时看不到未来答案，是因果 LM 训练的前提。
-5. `attention_mask` 是 `[B, T]`，两次 unsqueeze 插出 head 维和 query 维变 `[B,1,1,T]`，才能广播到 `scores [B,H,T,T]` 的所有 head/query；用 `-1e9` 是因为它和 causal 的 `-inf` 会相加，全 `-inf` 行会让 softmax 出 NaN，大负数更安全。
+5. `attention_mask` 是 `[B, T]`，两次 unsqueeze 插出 head 维和 query 维变 `[B,1,1,T]`，才能广播到 `scores [B,H,T,T]` 的所有 head/query；用 `-1e9` 是因为它要和 causal 的 `-inf` 相加，全 `-inf` 行做 softmax 是 NaN，有限大负数才能得到均匀分布。
+6. fp16 能表示的最小值约 `-65504`，`-1e9` 加在 fp16 的 `scores` 上会饱和成 `-inf`。若某行可见的 key 全被 pad 掉（左 padding 必然出现），整行 softmax 变 NaN，再通过下一层 K/V 投影污染同序列的有效 token。先 `.float()` 再乘掩码，累加就在 fp32 里完成；写在 `F.softmax(scores.float())` 里时溢出已经发生过了。
 </details>
