@@ -37,6 +37,7 @@
 | [07 · 投机解码](07-speculative-decoding.md) | MiniMind 逐 token 生成的基线 | 先猜后验、为何 lossless、接受率与加速上限（无损） |
 | [10 · FlashAttention](10-flash-attention.md) | v2 Attention 的 Flash / 标准两条路径 | IO-aware 分块 + online softmax，同结果更少显存往返 |
 | [18 · 显存账本与推理系统](18-memory-and-serving.md) | v2 训练的 bf16/梯度累积/DDP 开关 | 训练/推理显存分块、谁先爆用什么、PagedAttention |
+| [20 · 分布式训练](20-distributed-training.md) | v2 那三行 DDP 代码 | DP/TP/PP/ZeRO 四种切法、流水空泡、序列并行 |
 
 ## 训练方法
 
@@ -44,6 +45,7 @@
 |---|---|---|
 | [11 · PEFT 全家族](11-peft-family.md) | v2 的 LoRA（`model_lora.py`） | soft prompt 线（Prompt/Prefix/P-Tuning）+ Adapter + LoRA 变体，各自省什么改什么 |
 | [16 · 知识蒸馏](16-knowledge-distillation.md) | v2 的 `train_distillation.py` | 软标签 KL + 温度；白盒/黑盒/R1 蒸馏；压缩三条线里的一条 |
+| [21 · 剪枝](21-pruning.md) | 压缩三件套缺的那一件 | 非结构化 vs 结构化、依赖处理、为何 LLM 比 CV 难 |
 
 ## 模型家族
 
