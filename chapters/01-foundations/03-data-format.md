@@ -83,6 +83,20 @@ return {'prompt': prompt, 'answer': answer}
 
 也就是说，SFT/DPO 喂的是「完整对话」，RL 喂的是「半截 prompt + 待生成」。第 7 章展开。
 
+## 从「一条样本」到「一个 batch」之间
+
+上面讲的都是单个样本怎么变成张量。真实训练时，Dataset 吐出的是一条约 340 个 token 的序列，而一个 batch 里几十条序列长度各不相同、张量也没法堆叠。这一步由 collate 和补齐完成，它是整条数据管线里最容易被跳过、但直接决定算力利用率的一环。
+
+MiniMind 的做法是最直接的那种：`PretrainDataset` 在 `__getitem__` 里就把每条样本补齐到 `max_length`，于是 Dataset 输出的每条张量形状都一样，默认的 collate 直接 `torch.stack` 就能堆成 `[B, max_length]`，不需要自定义 `collate_fn`。
+
+```python
+input_ids = tokens + [self.tokenizer.pad_token_id] * (self.max_length - len(tokens))
+```
+
+代价在算力上。假设 `max_length=340`，而语料里大量样本只有 50–100 个 token，那么一个 batch 里过半的位置是 pad。这些位置在 loss 里被 `-100` 挡掉，梯度是零，但前向照算：attention 的 `[B, T, T]` 分数矩阵、softmax、FFN 的三次投影，全部按 `T=340` 跑。**`-100` 省的是梯度，不是计算。**
+
+这条账在 [03-pretrain/01](../03-pretrain/01-data-and-labels.md) 里算过具体数字。省它的办法是 packing——把多条短样本首尾拼进同一个窗口，拼满再截断；微调阶段还需要 4D attention mask 让拼进来的不同样本互不可见。MiniMind 保留了最朴素的补齐方式，换来的是数据管线只有三十行、一个 Dataset 类对应一种格式，读的时候不需要在 mask 构造里绕。
+
 ## 小结
 
 | 阶段 | 文件 | 关键字段 | Dataset 类 | 监督范围 |
@@ -97,6 +111,8 @@ return {'prompt': prompt, 'answer': answer}
 1. Pretrain 的 `labels` 是怎么从 `input_ids` 得到的？哪些位置不算 loss？预测下一个 token 的错位在哪一步做？
 2. SFT 和 Pretrain 的数据处理，最关键的区别是什么？
 3. RL 数据和 SFT 数据格式相同，但喂给模型的内容有什么不同？
+4. Dataset 里的补齐和 collate 是什么关系？为什么 MiniMind 不需要自定义 `collate_fn`？
+5. pad 位已经在 loss 里被 `-100` 忽略，为什么还算浪费算力？
 
 <details>
 <summary>参考答案</summary>
@@ -104,4 +120,6 @@ return {'prompt': prompt, 'answer': answer}
 1. `labels = input_ids.clone()`，再把 pad 位置设为 `-100`；pad 不算 loss，其余 token 都是监督目标。预测下一个 token 的 shift 在 `MiniMindForCausalLM.forward` 里做（`shift_logits`/`shift_labels`），不在 dataset。
 2. SFT 用 `generate_labels` 只把 assistant 回复的 token 设为监督目标，user/system 全设 `-100`；Pretrain 则监督除 pad 外的全部 token。
 3. SFT 喂完整对话（含 assistant 回复）；RL 只喂到 assistant 之前的 prompt（`add_generation_prompt=True`），回复留给模型在线生成后再打分。
+4. 补齐在 `__getitem__` 里做完，每条样本出来就已经是同形状的定长张量，所以默认 collate 直接 `torch.stack` 即可。换成 packing 之后序列长度不定，才需要自定义 `collate_fn` 做拼接并生成段 id 和 4D mask。
+5. `-100` 只作用在 loss 上、让这些位置不产生梯度，但前向计算照样跑完：attention 的分数矩阵、softmax、FFN 投影都按补齐后的长度执行。梯度为零不等于计算量为零。
 </details>

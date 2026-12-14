@@ -18,6 +18,66 @@
 
 **MiniMind 走了简化版**:它不自己从零训练 Reward Model,而是**加载一个现成的外部 RM**(`internlm2-1_8b-reward`,冻结,`train_grpo.py` 用 `AutoModel.from_pretrained`)给回答打分,再叠加一部分**规则 format 奖励**(答案格式、标签是否齐全)。这省掉了「采集偏好数据 + 从头训 RM」这一大步,但保留了「RM 打分 + 在线生成 + KL 约束」的 RL 内核。
 
+### 省掉的这一步:RM 到底怎么训出来
+
+上面那句「采集偏好数据 + 从头训 RM」压掉了一大段。它是整条 RLHF 流水线里最容易被当成黑盒的一环,而 MiniMind 恰好完全跳过了它——`train_ppo.py` 和 `train_grpo.py` 里只有 `AutoModel.from_pretrained(args.reward_model_path)` 这一行,`get_score` 是外部模型自带的。
+
+从头训一个 RM 是四步,和训练一个语言模型高度相似:
+
+**一、造偏好对。** 对同一个 prompt 采样 $k$ 条回答(通常 $k = 4 \sim 9$),让标注者做**排序**而不是绝对打分。人比较「A 和 B 哪个更好」的稳定性远高于「这条值 7.3 分还是 7.8 分」。排序可以拆成 $\binom{k}{2}$ 个 pairwise 比较,一个 prompt 就产出多条训练样本。这也是 RM 数据比 SFT 数据贵的原因——$k$ 条回答要全部采样出来,人工只看不改。
+
+**二、改造模型。** RM 的骨架就是 SFT 模型,把 `lm_head`(输出 `vocab_size` 维 logits)换成一个 `[hidden_size, 1]` 的线性头,输出一个标量。MiniMind 自己的 `CriticModel` 就是这么改的:
+
+```python
+class CriticModel(MiniMindForCausalLM):
+    def __init__(self, params):
+        super().__init__(params)
+        self.value_head = nn.Linear(params.hidden_size, 1)
+```
+
+**三、只取最后一个有效位置。** 一条 `prompt + response` 送进去,输出 `[B, T, 1]`,但整句话的分数只取 response 末尾那个位置:
+
+```python
+last_indices = (full_mask * torch.arange(full_mask.size(1))).argmax(dim=1)
+values = values_seq[torch.arange(B), last_indices]   # [B]
+```
+
+为什么是末尾?因为因果 attention 让最后一个位置的隐状态聚合了整条回答的信息,它才是「读完整段后给个总评」的位置。这和 RM「对整条回答给一个分」的语义对齐,也是[常见误区](#常见误区)里那条「RM 不是逐 token 打分」的来源。
+
+**四、用 pairwise 损失训练。** Bradley-Terry 模型假设「回答 $i$ 优于 $j$ 的概率」由两者分数差决定:
+
+$$P(i \succ j) = \sigma\big(r_i - r_j\big)$$
+
+对偏好对做极大似然,就是最小化
+
+$$\mathcal{L}_{RM} = -\log \sigma\big(r_{\text{chosen}} - r_{\text{rejected}}\big)$$
+
+这个损失只约束**差值**。$r$ 的绝对尺度是自由的——全体加 100 分损失不变。所以 RM 输出的分数没有绝对含义,只有「同 prompt 下谁高谁低」有意义。这也解释了为什么 MiniMind 在 `calculate_rewards` 里要把分数 `clamp` 到 $[-3, 3]$:外部 RM 的尺度不受控,截断是为了让 reward 和规则奖励(0~1 量级)能加在一起。
+
+**为什么 MiniMind 跳过这一步。** 训练一个可用的 RM 需要三样东西:足够大的偏好数据集、一个不弱于 policy 的底座模型、以及和 policy 分布匹配的采样。小模型教学场景里这三样都不具备——用 26M 的模型训出来的 RM 判别力有限,而用外部大 RM(1.8B)虽然分布有偏差,至少分数是可用的。代价是奖励信号和 policy 的实际能力脱节:一个 1.8B 的 judge 给 26M 的回答打的分,粒度远粗于它给自己的回答打分。
+
+**规则奖励补的正是这块。** `calculate_rewards` 里除了 RM 分数,还有一套基于正则的格式检查:
+
+```python
+pattern  = r"^</think>\n<answer>\n.*?\n</answer>$"
+pattern2 = r"^</think>\n\n<answer>\n.*?\n</answer>$"
+...
+if match_pattern or match_pattern2:
+    format_rewards.append(0.5)      # 格式全对 +0.5
+
+def mark_num(text):
+    reward = 0
+    if text.count("<think>") == 1: reward += 0.25
+    if text.count("</think>") == 1: reward += 0.25
+    if text.count("<answer>") == 1: reward += 0.25
+    if text.count("</answer>") == 1: reward += 0.25
+    return reward
+```
+
+格式奖 0.5、四个标签各 0.25,加起来最多 1.5。对一个 26M 的模型,这些信号比 RM 的连续打分**更容易学到**:标签闭没闭合是确定的,不需要判断语义。所以 MiniMind 的奖励实际是「粗粒度的 RM 分数 + 精确的格式分」的混合——用便宜的规则补齐小模型学得会的那部分,把 RM 留给真正需要判断质量的部分。
+
+**这套设计在 v3 里换了个形态。** `train_agent.py` 的奖励换成可验证信号为主:工具调用是否合法、`gt` 是否命中、格式是否闭合、以及未完成惩罚。这也是近两年 RL 后训练的整体趋势——**从「训一个 RM 猜人类偏好」转向「用 verifier 判对错」**。数学题有标准答案、代码能跑测试、工具调用有明确成败,这类任务上规则奖励比 RM 更可靠,也不会被 reward hacking 钻空子。RM 仍然用在开放问答这类没有确定答案的场景,但不再是默认选项。
+
 ## RLAIF:把打分的人换成 AI
 
 RM 依赖人工偏好标注,贵、慢、规模受限。RLAIF(AI 反馈的 RL)把偏好判断部分交给强模型:让 LLM 当 judge,对候选回答做排序/打分/critique,形成 AI 偏好数据,再喂给 PPO 或 DPO。
